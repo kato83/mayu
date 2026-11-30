@@ -1,6 +1,6 @@
 module github.com/kato83/mayu
 
-go 1.26.5
+go 1.26.11
 
 require (
 	github.com/Masterminds/semver/v3 v3.3.1
