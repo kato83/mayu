@@ -78,7 +78,9 @@ func (p *PostgresVulnDataProvider) fetchSummaryData(ctx context.Context, vulnIDs
 
 	for rows.Next() {
 		var vulnID string
-		var severityWorst int
+		// severity_worst is NULL when no source provides a severity. Per the OSV
+		// schema `severity` is optional, so NULL is normal (e.g. Ubuntu, Wolfi).
+		var severityWorst sql.NullInt32
 		var epssScore sql.NullFloat64
 		var ecosystemList sql.NullString
 
@@ -91,7 +93,9 @@ func (p *PostgresVulnDataProvider) fetchSummaryData(ctx context.Context, vulnIDs
 			continue
 		}
 
-		vd.SeverityWorst = severityWorst
+		if severityWorst.Valid {
+			vd.SeverityWorst = int(severityWorst.Int32)
+		}
 		if epssScore.Valid {
 			vd.EPSSScore = &epssScore.Float64
 		}
