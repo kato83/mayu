@@ -339,6 +339,11 @@ func (ing *Ingester) DeltaImport(ctx context.Context, ecosystem string) (*Stats,
 	// Phase 2+3: Fetch, parse, and store in parallel pipeline.
 	batchCh := make(chan []*model.Vulnerability, ing.storeWorkers*2)
 
+	// The producer must be stopped when the consumers fail; otherwise it blocks
+	// forever on a full batchCh (no one is reading) and we never return.
+	producerCtx, cancelProducer := context.WithCancel(ctx)
+	defer cancelProducer()
+
 	// Producer: fetch and parse in parallel, dispatch batches.
 	const maxDeltaWorkers = 10
 	var fetchErrors int64
@@ -351,7 +356,7 @@ func (ing *Ingester) DeltaImport(ctx context.Context, ecosystem string) (*Stats,
 		var mu sync.Mutex
 		batch := make([]*model.Vulnerability, 0, ing.batchSize)
 
-		fg, fCtx := errgroup.WithContext(ctx)
+		fg, fCtx := errgroup.WithContext(producerCtx)
 		fg.SetLimit(maxDeltaWorkers)
 
 		for i, entry := range updated {
@@ -419,12 +424,19 @@ func (ing *Ingester) DeltaImport(ctx context.Context, ecosystem string) (*Stats,
 		remaining := batch
 		mu.Unlock()
 		if len(remaining) > 0 {
-			batchCh <- remaining
+			select {
+			case batchCh <- remaining:
+			case <-producerCtx.Done():
+			}
 		}
 	}()
 
 	// Consumers: parallel store workers.
 	inserted, storeErr := ing.consumeBatches(ctx, batchCh, 0)
+	if storeErr != nil {
+		// Consumers are gone: unblock the producer so <-producerDone returns.
+		cancelProducer()
+	}
 	<-producerDone
 
 	if storeErr != nil {
@@ -505,6 +517,11 @@ func (ing *Ingester) storeBatches(ctx context.Context, vulns []*model.Vulnerabil
 func (ing *Ingester) streamParseAndStore(ctx context.Context, entries <-chan fetcher.ZipEntry, errCh <-chan error, total int, sourceEcosystem string) (inserted int, processed int, parseErrors int, err error) {
 	batchCh := make(chan []*model.Vulnerability, ing.storeWorkers*2)
 
+	// Stop the producer when the consumers fail; otherwise it blocks forever on
+	// a full batchCh and this function never returns (and never reports the error).
+	producerCtx, cancelProducer := context.WithCancel(ctx)
+	defer cancelProducer()
+
 	// Producer: read from entries channel, parse, and dispatch batches.
 	var producerErr error
 	var totalProcessed int64
@@ -534,8 +551,8 @@ func (ing *Ingester) streamParseAndStore(ctx context.Context, entries <-chan fet
 				copy(sendBatch, batch)
 				select {
 				case batchCh <- sendBatch:
-				case <-ctx.Done():
-					producerErr = ctx.Err()
+				case <-producerCtx.Done():
+					producerErr = producerCtx.Err()
 					return
 				}
 				batch = batch[:0]
@@ -546,8 +563,8 @@ func (ing *Ingester) streamParseAndStore(ctx context.Context, entries <-chan fet
 		if len(batch) > 0 {
 			select {
 			case batchCh <- batch:
-			case <-ctx.Done():
-				producerErr = ctx.Err()
+			case <-producerCtx.Done():
+				producerErr = producerCtx.Err()
 				return
 			}
 		}
@@ -555,6 +572,9 @@ func (ing *Ingester) streamParseAndStore(ctx context.Context, entries <-chan fet
 
 	// Consumers: parallel store workers.
 	totalInserted, storeErr := ing.consumeBatches(ctx, batchCh, total)
+	if storeErr != nil {
+		cancelProducer()
+	}
 
 	// Wait for producer to finish.
 	<-producerDone
